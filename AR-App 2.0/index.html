@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>QR → 3D (Web‑AR)</title>
+  <!-- model-viewer for Web/AR -->
+  <script type="module" src="https://unpkg.com/@google/model-viewer/dist/model-viewer.min.js"></script>
+  <!-- jsQR for QR decoding -->
+  <script src="https://unpkg.com/jsqr/dist/jsQR.js"></script>
+  <style>
+    :root { --bg:#0b0b0c; --fg:#fff; --muted:#a1a1aa; --card:#151517; --border:#2a2a2a; }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body { margin:0; font: 16px/1.4 system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, Noto Sans, Arial, sans-serif; background:var(--bg); color:var(--fg); }
+
+    /* Scanner Layer */
+    #scan, #overlay { position: fixed; inset: 0; }
+    #scan { width: 100%; height: 100%; object-fit: cover; background:#000; }
+    #overlay { display:flex; align-items:center; justify-content:center; pointer-events:none; }
+    .box { width: min(70vmin, 460px); height: min(70vmin, 460px); border: 2px solid rgba(255,255,255,.45); border-radius: 16px; }
+
+    /* UI */
+    #ui { position: fixed; left: 12px; right: 12px; bottom: env(safe-area-inset-bottom, 12px); display:flex; gap: 8px; flex-wrap: wrap; align-items:center; }
+    .chip { background: #111; border:1px solid var(--border); padding: .5rem .7rem; border-radius: 999px; font-size: .9rem; color: var(--muted); }
+    button { padding:.75rem 1rem; border-radius: 12px; border:1px solid var(--border); background: var(--card); color: var(--fg); font-weight: 600; }
+    button:active { transform: translateY(1px); }
+    .right { margin-left: auto; }
+
+    /* AR Viewer */
+    model-viewer { display:none; width:100vw; height:100vh; background:#000; }
+    model-viewer.show { display:block; }
+
+    /* Sheet */
+    .sheet { position: fixed; left:12px; right:12px; top:12px; display:flex; gap:8px; align-items:center; background:rgba(21,21,23,.85); border:1px solid var(--border); border-radius:16px; padding:.6rem .7rem; backdrop-filter: blur(6px); }
+    .code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:.92rem; padding:.15rem .4rem; border-radius:6px; background:#0e0e10; border:1px solid var(--border) }
+    a { color:#9cc7ff; text-decoration:none; }
+  </style>
+</head>
+<body>
+
+  <!-- Top info bar -->
+  <div class="sheet" id="top">
+    <span>Scanne einen QR‑Code. Inhalt = Schlüssel (z. B. <span class="code">chair01</span>) oder direkte GLB/USDZ‑URL.</span>
+    <span class="right chip" id="status">Kamera wird gestartet…</span>
+  </div>
+
+  <!-- Camera preview for scanning -->
+  <video id="scan" autoplay playsinline muted></video>
+  <canvas id="canvas" style="display:none;"></canvas>
+  <div id="overlay"><div class="box"></div></div>
+
+  <!-- AR viewer (appears after a hit) -->
+  <model-viewer id="viewer"
+    ar ar-modes="webxr scene-viewer quick-look"
+    camera-controls
+    disable-zoom
+    environment-image="neutral"
+    exposure="1" shadow-intensity="1"
+    poster=""
+    style="--poster-color: transparent;">
+  </model-viewer>
+
+  <!-- Bottom controls -->
+  <div id="ui">
+    <button id="restart" style="display:none;">Neu scannen</button>
+    <button id="swap" style="display:none;">Modell wechseln</button>
+    <span class="chip">Tippe in AR auf „In AR anzeigen“.</span>
+  </div>
+
+  <script>
+  /**
+   * 🔧 Mapping von QR‑Text → Modell‑URLs
+   * - Schlüssel: Textinhalt des QR‑Codes (z. B. "chair01")
+   * - Wert: { glb: '…', usdz: '…' } (usdz nur für iOS erforderlich)
+   * - Alternativ kann der QR direkt eine GLB/USDZ‑URL enthalten.
+   */
+  const MODEL_MAP = {
+  test: {
+    glb:  "https://raw.githubusercontent.com/johannesfresh/ar-models/main/test.glb",
+    usdz: "https://raw.githubusercontent.com/johannesfresh/ar-models/main/test.usdz"
+  },
+  fox: {
+    glb:  "https://modelviewer.dev/shared-assets/models/Fox.glb",
+    usdz: "https://modelviewer.dev/shared-assets/models/Fox.usdz"
+  }
+};
+    // ➕ weitere Einträge hier …
+
+  // Optional: erlaubte Fallback‑Modelle, durch Zyklus schaltbar
+  const FALLBACK_MODELS = ["chair01", "fox"];
+
+  // Helpers
+  const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const video = document.getElementById('scan');
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+  const statusEl = document.getElementById('status');
+  const viewer = document.getElementById('viewer');
+  const restartBtn = document.getElementById('restart');
+  const swapBtn = document.getElementById('swap');
+
+  let lastKey = null; // aktuell geladener KEY oder URL
+
+  // Kamera starten
+  async function startCamera() {
+    try {
+      statusEl.textContent = 'Bitte Kamerazugriff erlauben …';
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' } },
+        audio: false
+      });
+      video.srcObject = stream;
+      await video.play();
+      canvas.width = video.videoWidth || 1280;
+      canvas.height = video.videoHeight || 720;
+      statusEl.textContent = 'Scanne QR…';
+      scanLoop();
+    } catch (err) {
+      console.error(err);
+      statusEl.textContent = 'Kamera verweigert. Du kannst auch ein QR‑Bild in den Tab ziehen.';
+      // Desktop‑Fallback: drag&drop Bild erlauben
+      enableImageDrop();
+    }
+  }
+
+  function stopCamera() {
+    const s = video.srcObject; if (!s) return;
+    for (const t of s.getTracks()) t.stop();
+    video.srcObject = null;
+  }
+
+  function scanLoop() {
+    if (!video.srcObject) return;
+    if (video.readyState !== video.HAVE_ENOUGH_DATA) {
+      return requestAnimationFrame(scanLoop);
+    }
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const code = jsQR(img.data, img.width, img.height, { inversionAttempts: 'dontInvert' });
+    if (code && code.data) {
+      onQR(code.data.trim());
+    } else {
+      requestAnimationFrame(scanLoop);
+    }
+  }
+
+  function pickModelForKey(keyOrUrl) {
+    // direkte URL erkannt
+    if (/^https?:\/\/.+\.(glb|gltf|usdz)(\?.*)?$/i.test(keyOrUrl)) {
+      return isIOS ? { usdz: keyOrUrl } : { glb: keyOrUrl };
+    }
+    // Mapping‑Lookup
+    const entry = MODEL_MAP[keyOrUrl];
+    return entry || null;
+  }
+
+  function loadIntoViewer(entry) {
+  if (!entry) return false;
+  const src = isIOS ? (entry.usdz || entry.glb) : (entry.glb || entry.usdz);
+  if (!src) { statusEl.textContent = "Kein passendes Format (GLB/USDZ) gefunden."; return false; }
+
+  viewer.src = src;
+  if (isIOS && entry.usdz) viewer.setAttribute('ios-src', entry.usdz); else viewer.removeAttribute('ios-src');
+  viewer.classList.add('show');
+
+  console.log("Lade Modell:", src);
+
+  const onLoad = () => {
+    console.log("Model erfolgreich geladen.");
+    statusEl.textContent = 'Modell geladen. Tippe auf „In AR anzeigen“.';
+    viewer.removeEventListener("load", onLoad);
+  };
+  const onError = (e) => {
+    console.error("Fehler im model-viewer:", e);
+    statusEl.textContent = 'Fehler beim Laden des Modells (URL/CORS/Format prüfen).';
+    viewer.classList.remove('show');
+    viewer.src = '';
+    viewer.removeEventListener("error", onError);
+  };
+  viewer.addEventListener("load", onLoad, { once: true });
+  viewer.addEventListener("error", onError, { once: true });
+
+  return true;
+}
+
+
+  function onQR(text) {
+    const entry = pickModelForKey(text);
+    if (!entry) {
+      statusEl.textContent = `Kein Modell für "${text}" gefunden`;
+      requestAnimationFrame(scanLoop);
+      return;
+    }
+    stopCamera();
+    lastKey = text;
+    loadIntoViewer(entry);
+    statusEl.textContent = 'Modell geladen. Tippe auf „In AR anzeigen“.';
+    restartBtn.style.display = 'inline-block';
+    swapBtn.style.display = FALLBACK_MODELS.length > 1 ? 'inline-block' : 'none';
+  }
+
+  restartBtn.addEventListener('click', () => {
+    viewer.classList.remove('show');
+    viewer.src = '';
+    restartBtn.style.display = 'none';
+    swapBtn.style.display = 'none';
+    statusEl.textContent = 'Scanne QR…';
+    startCamera();
+  });
+
+  swapBtn.addEventListener('click', () => {
+    if (!FALLBACK_MODELS.length) return;
+    const idx = Math.max(0, FALLBACK_MODELS.indexOf(lastKey));
+    const nextKey = FALLBACK_MODELS[(idx + 1) % FALLBACK_MODELS.length];
+    const entry = pickModelForKey(nextKey);
+    if (loadIntoViewer(entry)) {
+      lastKey = nextKey;
+      statusEl.textContent = `Modell gewechselt: ${nextKey}`;
+    }
+  });
+
+  // Desktop‑Fallback: QR‑Bild ablegen → decodieren
+  function enableImageDrop() {
+    document.body.addEventListener('dragover', e => { e.preventDefault(); });
+    document.body.addEventListener('drop', async e => {
+      e.preventDefault();
+      const file = [...e.dataTransfer.files].find(f => /image\/.+/.test(f.type));
+      if (!file) return;
+      const img = new Image();
+      img.onload = () => {
+        canvas.width = img.width; canvas.height = img.height;
+        ctx.drawImage(img, 0, 0);
+        const data = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const code = jsQR(data.data, data.width, data.height);
+        if (code && code.data) onQR(code.data.trim());
+        else statusEl.textContent = 'Kein QR im Bild gefunden.';
+      };
+      img.src = URL.createObjectURL(file);
+    });
+  }
+
+  // Optional: Direktstart mit ?key=fox oder ?url=https://…
+  function tryAutoLoadFromURL() {
+    const p = new URLSearchParams(location.search);
+    const key = p.get('key');
+    const url = p.get('url');
+    if (key || url) {
+      const text = key || url;
+      const entry = pickModelForKey(text);
+      if (entry && loadIntoViewer(entry)) {
+        lastKey = text;
+        statusEl.textContent = 'Modell geladen.';
+        restartBtn.style.display = 'inline-block';
+        swapBtn.style.display = FALLBACK_MODELS.length > 1 ? 'inline-block' : 'none';
+        return true;
+      }
+    }
+    return false;
+  }
+
+  (async function init(){
+    const autoloaded = tryAutoLoadFromURL();
+    if (!autoloaded) await startCamera();
+  })();
+  </script>
+</body>
+</html>
